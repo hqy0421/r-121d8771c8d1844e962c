@@ -13,8 +13,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 
 	"github.com/jetstack/version-checker/pkg/api"
 	"github.com/jetstack/version-checker/pkg/client"
@@ -220,6 +220,124 @@ func TestController_SyncContainer_NoVersionFoundReportsFailureMetric(t *testing.
 	})
 	require.NotNil(t, metric.Counter)
 	assert.Equal(t, float64(1), metric.Counter.GetValue())
+}
+
+// TestController_CheckContainer_PendingDigest verifies that when the running
+// digest is unknown the container is reported as pending and no "latest" claim
+// is registered, even though the searcher would return an image.
+func TestController_CheckContainer_PendingDigest(t *testing.T) {
+	t.Parallel()
+
+	log := logrus.NewEntry(logrus.New())
+	reg := prometheus.NewRegistry()
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "main-container", Image: "docker.io/example/app:v1.2.3"},
+			},
+		},
+		// No ContainerStatuses: the running digest is unknown.
+	}
+	kubeClient := fake.NewClientBuilder().WithObjects(pod).Build()
+	m := metrics.New(log, reg, kubeClient)
+
+	controller := &PodReconciler{
+		Log: log,
+		VersionChecker: checker.New(
+			fakesearch.New().With(&api.ImageTag{Tag: "v1.2.3", SHA: "sha256:aaaa"}, nil),
+		),
+		Metrics:        m,
+		defaultTestAll: true,
+	}
+
+	err := controller.checkContainer(context.Background(), log, pod, &pod.Spec.Containers[0], "container", &api.Options{})
+	require.NoError(t, err)
+
+	metricFamilies, err := reg.Gather()
+	require.NoError(t, err)
+
+	findMetricWithLabels(t, metricFamilies, "version_checker_digest_pending", map[string]string{
+		"namespace": "default",
+		"pod":       "test-pod",
+		"container": "main-container",
+		"image":     "docker.io/example/app",
+	})
+
+	// No unconfirmed "latest" claim is emitted.
+	assert.False(t, hasMetricNamed(metricFamilies, "version_checker_is_latest_version"))
+}
+
+// TestController_CheckContainer_ContentChanged verifies that a same-tag digest
+// change is surfaced through the content_changed metric and reported as not up
+// to date.
+func TestController_CheckContainer_ContentChanged(t *testing.T) {
+	t.Parallel()
+
+	log := logrus.NewEntry(logrus.New())
+	reg := prometheus.NewRegistry()
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "main-container", Image: "docker.io/example/app:v1.2.3"},
+			},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{Name: "main-container", ImageID: "docker.io/example/app@sha256:running"},
+			},
+		},
+	}
+	kubeClient := fake.NewClientBuilder().WithObjects(pod).Build()
+	m := metrics.New(log, reg, kubeClient)
+
+	controller := &PodReconciler{
+		Log: log,
+		VersionChecker: checker.New(
+			// The latest image is the same version, but a different digest.
+			fakesearch.New().With(&api.ImageTag{Tag: "v1.2.3", SHA: "sha256:new"}, nil),
+		),
+		Metrics:        m,
+		defaultTestAll: true,
+	}
+
+	err := controller.checkContainer(context.Background(), log, pod, &pod.Spec.Containers[0], "container", &api.Options{})
+	require.NoError(t, err)
+
+	metricFamilies, err := reg.Gather()
+	require.NoError(t, err)
+
+	changed := findMetricWithLabels(t, metricFamilies, "version_checker_is_content_changed", map[string]string{
+		"namespace":      "default",
+		"pod":            "test-pod",
+		"container":      "main-container",
+		"image":          "docker.io/example/app",
+		"running_digest": "sha256:running",
+		"tag_digest":     "sha256:new",
+	})
+	require.NotNil(t, changed.Gauge)
+	assert.Equal(t, float64(1), changed.Gauge.GetValue())
+
+	latest := findMetricWithLabels(t, metricFamilies, "version_checker_is_latest_version", map[string]string{
+		"namespace": "default",
+		"pod":       "test-pod",
+		"container": "main-container",
+		"image":     "docker.io/example/app",
+	})
+	require.NotNil(t, latest.Gauge)
+	assert.Equal(t, float64(0), latest.Gauge.GetValue(), "a content change is not up to date")
+}
+
+func hasMetricNamed(metricFamilies []*dto.MetricFamily, name string) bool {
+	for _, mf := range metricFamilies {
+		if mf.GetName() == name && len(mf.GetMetric()) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func findMetricWithLabels(t *testing.T, metricFamilies []*dto.MetricFamily, name string, expectedLabels map[string]string) *dto.Metric {

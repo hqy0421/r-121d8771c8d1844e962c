@@ -120,14 +120,15 @@ func (v *Version) CurrentImage(ctx context.Context, imageURL, imageSHA, imageTag
 
 	// Prefer an exact digest (SHA) match; fall back to a tag match so that
 	// manifest-list images (whose running platform SHA may not appear in the
-	// tag list) are still recognised as present upstream.
+	// tag list) are still recognised as present upstream. An empty imageSHA
+	// skips digest matching entirely and resolves by tag only.
 	var tagMatch *api.ImageTag
 	for i := range tags {
-		if tags[i].SHA == imageSHA {
+		if imageSHA != "" && tags[i].SHA == imageSHA {
 			return &tags[i], nil
 		}
 		for _, child := range tags[i].Children {
-			if child.SHA == imageSHA {
+			if imageSHA != "" && child.SHA == imageSHA {
 				return child, nil
 			}
 		}

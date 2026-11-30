@@ -102,6 +102,30 @@ func (c *PodReconciler) checkContainer(ctx context.Context, log *logrus.Entry,
 		return nil
 	}
 
+	// The digest the container is actually running could not be determined, so
+	// nothing can be said about what is deployed. Report this as pending instead
+	// of inferring from the tag that the registry's latest version is running.
+	if result.Pending {
+		log.Debugf("image digest pending for %s:%s, cannot confirm running version",
+			result.ImageURL, result.CurrentVersion)
+		c.Metrics.ImagePending(pod.Namespace, pod.Name,
+			container.Name, containerType,
+			result.ImageURL, true,
+		)
+		return nil
+	}
+
+	// The digest is known: clear any pending marker left by a previous check.
+	c.Metrics.ImagePending(pod.Namespace, pod.Name,
+		container.Name, containerType,
+		result.ImageURL, false,
+	)
+
+	if result.ContentChanged {
+		log.Debugf("image content changed for %s:%s: running digest %s, tag now resolves to %s",
+			result.ImageURL, result.CurrentVersion, result.RunningDigest, result.TagDigest)
+	}
+
 	if result.IsLatest {
 		log.Debugf("image is latest %s:%s",
 			result.ImageURL, result.CurrentVersion)
@@ -114,6 +138,12 @@ func (c *PodReconciler) checkContainer(ctx context.Context, log *logrus.Entry,
 		container.Name, containerType,
 		result.ImageURL, result.IsLatest,
 		result.CurrentVersion, result.LatestVersion,
+	)
+
+	c.Metrics.ImageContentChanged(pod.Namespace, pod.Name,
+		container.Name, containerType,
+		result.ImageURL, result.ContentChanged,
+		result.RunningDigest, result.TagDigest,
 	)
 
 	c.Metrics.ImageTimestamp(pod.Namespace, pod.Name,

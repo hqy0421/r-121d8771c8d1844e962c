@@ -29,6 +29,8 @@ type Metrics struct {
 	containerImageErrors    *prometheus.CounterVec
 	containerImageTimestamp *prometheus.GaugeVec
 	containerImageAvailable *prometheus.GaugeVec
+	containerImageChanged   *prometheus.GaugeVec
+	containerImagePending   *prometheus.GaugeVec
 
 	// Kubernetes version metric
 	kubernetesVersion *prometheus.GaugeVec
@@ -116,6 +118,26 @@ func New(log *logrus.Entry, reg ctrmetrics.RegistererGatherer, cache k8sclient.R
 			"namespace", "pod", "container", "container_type", "image",
 		},
 	)
+	containerImageChanged := promauto.With(reg).NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: MetricNamespace,
+			Name:      "is_content_changed",
+			Help:      "Whether the referenced tag now resolves to a different digest upstream than the running image (1) or matches (0)",
+		},
+		[]string{
+			"namespace", "pod", "container", "container_type", "image", "running_digest", "tag_digest",
+		},
+	)
+	containerImagePending := promauto.With(reg).NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: MetricNamespace,
+			Name:      "digest_pending",
+			Help:      "Whether the running image digest is unknown and the deployed content cannot yet be confirmed (1) or is known (absent)",
+		},
+		[]string{
+			"namespace", "pod", "container", "container_type", "image",
+		},
+	)
 
 	return &Metrics{
 		log:   log.WithField("module", "metrics"),
@@ -129,6 +151,8 @@ func New(log *logrus.Entry, reg ctrmetrics.RegistererGatherer, cache k8sclient.R
 		kubernetesVersion:       kubernetesVersion,
 		containerImageTimestamp: containerImageTimestamp,
 		containerImageAvailable: containerImageAvailable,
+		containerImageChanged:   containerImageChanged,
+		containerImagePending:   containerImagePending,
 		roundTripper:            NewRoundTripper(reg),
 	}
 }
@@ -173,6 +197,8 @@ func (m *Metrics) RemoveImage(namespace, pod, container, containerType string) {
 	total += m.containerImageErrors.DeletePartialMatch(labels)
 	total += m.containerImageTimestamp.DeletePartialMatch(labels)
 	total += m.containerImageAvailable.DeletePartialMatch(labels)
+	total += m.containerImageChanged.DeletePartialMatch(labels)
+	total += m.containerImagePending.DeletePartialMatch(labels)
 
 	m.log.Infof("Removed %d metrics for image %s/%s/%s (%s)", total, namespace, pod, container, containerType)
 }
@@ -198,6 +224,12 @@ func (m *Metrics) RemovePod(namespace, pod string) {
 		buildPodPartialLabels(namespace, pod),
 	)
 	total += m.containerImageAvailable.DeletePartialMatch(
+		buildPodPartialLabels(namespace, pod),
+	)
+	total += m.containerImageChanged.DeletePartialMatch(
+		buildPodPartialLabels(namespace, pod),
+	)
+	total += m.containerImagePending.DeletePartialMatch(
 		buildPodPartialLabels(namespace, pod),
 	)
 
@@ -282,4 +314,78 @@ func (m *Metrics) ImageAvailable(namespace, pod, container, containerType, image
 	m.containerImageAvailable.With(
 		buildLastUpdatedLabels(namespace, pod, container, containerType, imageURL),
 	).Set(value)
+}
+
+// ImageContentChanged records whether the referenced tag now resolves to a
+// different digest upstream than the digest the container is actually running.
+// A content change is a same-tag digest change, distinct from a version
+// upgrade; it clears once the container is restarted onto the new digest and the
+// running and tag digests match again.
+func (m *Metrics) ImageContentChanged(namespace, pod, container, containerType, imageURL string,
+	changed bool, runningDigest, tagDigest string,
+) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !m.PodExists(context.Background(), namespace, pod) {
+		m.log.WithField("metric", "ImageContentChanged").Warnf("pod %s/%s not found, not registering content change", namespace, pod)
+		return
+	}
+
+	// Ensure we don't leave stale series behind when the digests change or when
+	// the tag can no longer be resolved.
+	m.containerImageChanged.DeletePartialMatch(
+		buildContainerPartialLabels(namespace, pod, container, containerType),
+	)
+
+	// Only expose the series when a tag digest could be resolved. Without a tag
+	// digest there is nothing to compare against, so emitting 0 would falsely
+	// imply the running content matches the tag.
+	if tagDigest == "" {
+		return
+	}
+
+	value := 0.0
+	if changed {
+		value = 1.0
+	}
+
+	m.containerImageChanged.With(
+		buildDigestLabels(namespace, pod, container, containerType, imageURL, runningDigest, tagDigest),
+	).Set(value)
+}
+
+// ImagePending records whether the digest of the running image is unknown. When
+// true, the deployed content cannot be confirmed and no inference about
+// whether the registry's latest version is running should be made. When false,
+// any previously emitted pending marker is removed.
+func (m *Metrics) ImagePending(namespace, pod, container, containerType, imageURL string, pending bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !m.PodExists(context.Background(), namespace, pod) {
+		m.log.WithField("metric", "ImagePending").Warnf("pod %s/%s not found, not registering digest state", namespace, pod)
+		return
+	}
+
+	m.containerImagePending.DeletePartialMatch(
+		buildContainerPartialLabels(namespace, pod, container, containerType),
+	)
+
+	if !pending {
+		return
+	}
+
+	// While the running digest is unknown, any previously emitted claim about
+	// the deployed content is unconfirmed. Drop the derived series so the
+	// container is reported as pending rather than as up to date.
+	labels := buildContainerPartialLabels(namespace, pod, container, containerType)
+	m.containerImageVersion.DeletePartialMatch(labels)
+	m.containerImageTimestamp.DeletePartialMatch(labels)
+	m.containerImageAvailable.DeletePartialMatch(labels)
+	m.containerImageChanged.DeletePartialMatch(labels)
+
+	m.containerImagePending.With(
+		buildLastUpdatedLabels(namespace, pod, container, containerType, imageURL),
+	).Set(1)
 }

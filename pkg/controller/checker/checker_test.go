@@ -24,14 +24,18 @@ func TestContainer(t *testing.T) {
 		searchResp *api.ImageTag
 		expResult  *Result
 	}{
-		"no status sha should return nil, nil": {
+		"no status sha should return a pending result, not nil": {
 			statusSHA:  "",
 			imageURL:   "version-checker:v0.2.0",
 			opts:       nil,
 			searchResp: nil,
-			expResult:  nil,
+			expResult: &Result{
+				CurrentVersion: "v0.2.0",
+				ImageURL:       "version-checker",
+				Pending:        true,
+			},
 		},
-		"if v0.2.0 is latest version, but different sha, then not latest": {
+		"if v0.2.0 is latest version, but different sha, then not latest and content changed": {
 			statusSHA: "localhost:5000/version-checker@sha:123",
 			imageURL:  "localhost:5000/version-checker:v0.2.0",
 			opts:      new(api.Options),
@@ -44,6 +48,8 @@ func TestContainer(t *testing.T) {
 				LatestVersion:  "v0.2.0@sha:456",
 				ImageURL:       "localhost:5000/version-checker",
 				IsLatest:       false,
+				TagDigest:      "sha:456",
+				ContentChanged: true,
 			},
 		},
 		"if v0.2.0 is latest version, but same sha, then latest": {
@@ -59,6 +65,7 @@ func TestContainer(t *testing.T) {
 				LatestVersion:  "v0.2.0",
 				ImageURL:       "localhost:5000/version-checker",
 				IsLatest:       true,
+				TagDigest:      "sha:123",
 			},
 		},
 		"if v0.2.0 is latest version, but sha is in a child, then latest": {
@@ -75,6 +82,7 @@ func TestContainer(t *testing.T) {
 				LatestVersion:  "v0.2.0",
 				ImageURL:       "localhost:5000/version-checker",
 				IsLatest:       true,
+				TagDigest:      "sha:abc1234",
 			},
 		},
 		"if v0.2.0 is latest version, but sha is not in cache, then not latest": {
@@ -334,14 +342,190 @@ func TestContainer(t *testing.T) {
 			require.NoError(t, err)
 
 			// Container enriches successful results with availability; the fake
-			// resolves the current image, so every non-nil result is available.
-			if test.expResult != nil {
+			// resolves the current image, so every non-nil result that is not
+			// pending is available. Pending results skip the lookup entirely.
+			if test.expResult != nil && !test.expResult.Pending {
 				available := true
 				test.expResult.Available = &available
+				// The running digest always comes from the pod status.
+				test.expResult.RunningDigest = containerStatusImageSHA(pod, "test-name")
 			}
 			assert.Exactly(t, test.expResult, result)
 		})
 	}
+}
+
+// TestContainerContentChange verifies that a tag which now resolves to a
+// different digest than the running one is reported as a content change of the
+// same tag, distinct from an ordinary version upgrade.
+func TestContainerContentChange(t *testing.T) {
+	log := logrus.NewEntry(logrus.New())
+
+	newPod := func(imageID string) *corev1.Pod {
+		return &corev1.Pod{
+			Status: corev1.PodStatus{
+				ContainerStatuses: []corev1.ContainerStatus{
+					{Name: "test-name", ImageID: imageID},
+				},
+			},
+		}
+	}
+	container := &corev1.Container{
+		Name:  "test-name",
+		Image: "localhost:5000/version-checker:v0.2.0",
+	}
+
+	t.Run("same tag re-pushed to a new digest is a content change, not a version upgrade", func(t *testing.T) {
+		checker := New(search.New().With(&api.ImageTag{Tag: "v0.2.0", SHA: "sha:456"}, nil))
+
+		result, err := checker.Container(context.TODO(), log,
+			newPod("localhost:5000/version-checker@sha:123"), container, new(api.Options))
+		require.NoError(t, err)
+
+		assert.True(t, result.ContentChanged)
+		assert.False(t, result.IsLatest)
+		assert.Equal(t, "sha:123", result.RunningDigest)
+		assert.Equal(t, "sha:456", result.TagDigest)
+		// The version string is unchanged; only the digest moved.
+		assert.Equal(t, "v0.2.0@sha:123", result.CurrentVersion)
+		assert.Equal(t, "v0.2.0@sha:456", result.LatestVersion)
+	})
+
+	t.Run("a newer upstream version is a version upgrade, not a content change", func(t *testing.T) {
+		checker := New(search.New().
+			With(&api.ImageTag{Tag: "v0.3.0", SHA: "sha:456"}, nil).
+			// The v0.2.0 tag still resolves to the digest the pod is running.
+			WithCurrentImage(&api.ImageTag{Tag: "v0.2.0", SHA: "sha:123"}, nil))
+
+		result, err := checker.Container(context.TODO(), log,
+			newPod("localhost:5000/version-checker@sha:123"), container, new(api.Options))
+		require.NoError(t, err)
+
+		assert.False(t, result.ContentChanged)
+		assert.False(t, result.IsLatest)
+		assert.Equal(t, "v0.3.0", result.LatestVersion)
+		assert.Equal(t, "sha:123", result.TagDigest)
+	})
+
+	t.Run("after restart onto the new digest the content change clears", func(t *testing.T) {
+		checker := New(search.New().With(&api.ImageTag{Tag: "v0.2.0", SHA: "sha:456"}, nil))
+
+		result, err := checker.Container(context.TODO(), log,
+			newPod("localhost:5000/version-checker@sha:456"), container, new(api.Options))
+		require.NoError(t, err)
+
+		assert.False(t, result.ContentChanged)
+		assert.True(t, result.IsLatest)
+		assert.Equal(t, "sha:456", result.RunningDigest)
+		assert.Equal(t, "sha:456", result.TagDigest)
+	})
+}
+
+// TestContainerPending verifies that when the running digest cannot be
+// determined the check is reported as pending, and the tag is never used to
+// infer that the registry's latest version is already running.
+func TestContainerPending(t *testing.T) {
+	log := logrus.NewEntry(logrus.New())
+
+	t.Run("no container status yields pending, never latest", func(t *testing.T) {
+		// The fake would happily claim the running image is the latest version,
+		// but with no digest we must not consult it to claim that.
+		checker := New(search.New().With(&api.ImageTag{Tag: "v0.2.0", SHA: "sha:456"}, nil))
+
+		pod := &corev1.Pod{}
+		container := &corev1.Container{
+			Name:  "test-name",
+			Image: "localhost:5000/version-checker:v0.2.0",
+		}
+
+		result, err := checker.Container(context.TODO(), log, pod, container, new(api.Options))
+		require.NoError(t, err)
+
+		assert.True(t, result.Pending)
+		assert.False(t, result.IsLatest)
+		assert.Empty(t, result.LatestVersion)
+		assert.Empty(t, result.RunningDigest)
+		assert.Nil(t, result.Available)
+	})
+
+	t.Run("pending is reported even when the tag is floating", func(t *testing.T) {
+		checker := New(search.New().With(&api.ImageTag{Tag: "v0.2.0", SHA: "sha:456"}, nil))
+
+		pod := &corev1.Pod{}
+		container := &corev1.Container{
+			Name:  "test-name",
+			Image: "localhost:5000/version-checker:latest",
+		}
+
+		result, err := checker.Container(context.TODO(), log, pod, container, new(api.Options))
+		require.NoError(t, err)
+
+		assert.True(t, result.Pending)
+		assert.False(t, result.IsLatest)
+		assert.Empty(t, result.LatestVersion)
+	})
+}
+
+// TestContainerDigestPinnedNotOverridden verifies that a digest-pinned
+// reference is treated as a fixed investigation: a later floating tag lookup
+// must not overwrite the running digest or flag a content change.
+func TestContainerDigestPinnedNotOverridden(t *testing.T) {
+	log := logrus.NewEntry(logrus.New())
+
+	// LatestImage returns a tag pointing at a different digest; if the pinned
+	// reference were resolved via a floating tag this would be seen as drift.
+	checker := New(search.New().With(&api.ImageTag{Tag: "v0.2.0", SHA: "sha:999"}, nil))
+
+	pod := &corev1.Pod{
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{Name: "test-name", ImageID: "localhost:5000/version-checker@sha:123"},
+			},
+		},
+	}
+	container := &corev1.Container{
+		Name:  "test-name",
+		Image: "localhost:5000/version-checker@sha:123",
+	}
+
+	result, err := checker.Container(context.TODO(), log, pod, container, new(api.Options))
+	require.NoError(t, err)
+
+	assert.False(t, result.ContentChanged)
+	assert.Equal(t, "sha:123", result.RunningDigest)
+	assert.Empty(t, result.TagDigest, "a digest-pinned reference has no floating tag to compare")
+	assert.Equal(t, "sha:123", result.CurrentVersion)
+}
+
+// TestContainerChildDigestNoFalseChange verifies that a running platform digest
+// present among the tag's manifest-list children is not reported as a content
+// change.
+func TestContainerChildDigestNoFalseChange(t *testing.T) {
+	log := logrus.NewEntry(logrus.New())
+
+	checker := New(search.New().With(&api.ImageTag{
+		Tag:      "v0.2.0",
+		SHA:      "sha:manifest",
+		Children: []*api.ImageTag{{SHA: "sha:123"}, {SHA: "sha:456"}},
+	}, nil))
+
+	pod := &corev1.Pod{
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{Name: "test-name", ImageID: "localhost:5000/version-checker@sha:123"},
+			},
+		},
+	}
+	container := &corev1.Container{
+		Name:  "test-name",
+		Image: "localhost:5000/version-checker:v0.2.0",
+	}
+
+	result, err := checker.Container(context.TODO(), log, pod, container, new(api.Options))
+	require.NoError(t, err)
+
+	assert.False(t, result.ContentChanged)
+	assert.Equal(t, "sha:manifest", result.TagDigest)
 }
 
 func TestContainerStatusImageSHA(t *testing.T) {

@@ -29,6 +29,22 @@ type Result struct {
 	// Available indicates whether the running image was found upstream. Nil
 	// means availability could not be determined (a lookup error occurred).
 	Available *bool
+	// RunningDigest is the digest the container is actually running, taken from
+	// the pod container status. It is never inferred from a registry tag.
+	RunningDigest string
+	// TagDigest is the digest that the tag referenced by the container currently
+	// resolves to upstream. It is empty when the reference is pinned by digest
+	// or when the upstream digest could not be determined.
+	TagDigest string
+	// ContentChanged is true when the referenced tag now resolves to a different
+	// digest upstream than the one the container is running. This is a content
+	// change of an existing tag, not a version upgrade.
+	ContentChanged bool
+	// Pending is true when the digest the container is actually running could
+	// not be determined. In this state nothing can be said about the deployed
+	// content or whether it is up to date, so LatestVersion is left empty and
+	// IsLatest is false rather than inferring from the tag.
+	Pending bool
 }
 
 func New(search search.Searcher) *Checker {
@@ -43,17 +59,35 @@ func (c *Checker) Container(ctx context.Context, log *logrus.Entry,
 	container *corev1.Container,
 	opts *api.Options,
 ) (*Result, error) {
-	statusSHA := containerStatusImageSHA(pod, container.Name)
-	if len(statusSHA) == 0 {
-		return nil, nil
-	}
+	// runningDigest is the digest the container is actually running, taken from
+	// the pod status. This is the source of truth for what content is deployed;
+	// a registry tag must never be used to infer it.
+	runningDigest := containerStatusImageSHA(pod, container.Name)
 
 	imageURL, currentTag, currentSHA := urlTagSHAFromImage(container.Image)
 	usingSHA, usingTag := len(currentSHA) > 0, len(currentTag) > 0
 
+	// If the digest the container is actually running could not be determined,
+	// we cannot say what content is deployed. Report the check as pending rather
+	// than inferring from the tag that the registry's latest version is running.
+	if len(runningDigest) == 0 {
+		currentVersion := currentTag
+		if len(currentVersion) == 0 {
+			currentVersion = currentSHA
+		}
+		if opts != nil {
+			imageURL = c.overrideImageURL(log, imageURL, opts)
+		}
+		return &Result{
+			CurrentVersion: currentVersion,
+			ImageURL:       imageURL,
+			Pending:        true,
+		}, nil
+	}
+
 	if opts.ResolveSHAToTags {
 
-		if len(*opts.OverrideURL) > 0 {
+		if opts.OverrideURL != nil && len(*opts.OverrideURL) > 0 {
 			imageURL = *opts.OverrideURL
 		}
 		resolvedTag, err := c.search.ResolveSHAToTag(ctx, imageURL, currentSHA)
@@ -77,20 +111,25 @@ func (c *Checker) Container(ctx context.Context, log *logrus.Entry,
 	var result *Result
 	var err error
 	if opts.UseSHA {
-		result, err = c.handleSHA(ctx, imageURL, statusSHA, opts, usingTag, currentTag)
+		result, err = c.handleSHA(ctx, imageURL, runningDigest, opts, usingTag, currentTag)
 	} else {
-		result, err = c.handleSemver(ctx, imageURL, statusSHA, currentTag, usingSHA, opts)
+		result, err = c.handleSemver(ctx, imageURL, runningDigest, currentTag, usingSHA, opts)
 	}
 	if err != nil {
 		return nil, err
 	}
+
+	result.RunningDigest = runningDigest
+	// A digest-pinned reference is a fixed investigation: skip the floating tag
+	// lookup so it cannot override the running digest.
+	c.classifyDigestDrift(ctx, log, imageURL, runningDigest, currentTag, usingSHA, opts, result)
 
 	// Enrich the result with the creation timestamp and availability of the
 	// currently running image. This is best-effort: a lookup error must not
 	// discard the primary version-check result (availability stays unknown),
 	// while a nil image with no error means the running image was not found
 	// upstream (unavailable), leaving Timestamp as zero.
-	currentImage, err := c.search.CurrentImage(ctx, imageURL, statusSHA, currentTag)
+	currentImage, err := c.search.CurrentImage(ctx, imageURL, runningDigest, currentTag)
 	if err != nil {
 		log.WithField("module", "checker").Warnf("failed to look up current image: %s", err)
 	} else {
@@ -107,6 +146,55 @@ func (c *Checker) Container(ctx context.Context, log *logrus.Entry,
 func (c *Checker) handleLatestOrEmptyTag(log *logrus.Entry, currentTag, currentSHA string, opts *api.Options) {
 	opts.UseSHA = true
 	log.WithField("module", "checker").Debugf("image using %q tag, comparing image SHA %q", currentTag, currentSHA)
+}
+
+// classifyDigestDrift records which digest the referenced tag currently
+// resolves to upstream and flags when it differs from the digest the container
+// is actually running. A digest-pinned reference is treated as an authoritative
+// fixed investigation, so a floating tag lookup is never allowed to override
+// it.
+func (c *Checker) classifyDigestDrift(ctx context.Context, log *logrus.Entry,
+	imageURL, runningDigest string, currentTag string, usingSHA bool, opts *api.Options, result *Result,
+) {
+	// When comparing purely by digest there is no tag reference to drift, and a
+	// digest-pinned container is a fixed investigation the floating tag lookup
+	// must not override.
+	if usingSHA || opts.UseSHA || len(runningDigest) == 0 || len(currentTag) == 0 {
+		return
+	}
+
+	// A floating "latest"/empty tag moving is expected rather than a content
+	// change of a pinned version, and it is already compared by digest.
+	if c.isLatestOrEmptyTag(currentTag) {
+		return
+	}
+
+	// Resolve the digest the *tag* points to now. Passing an empty SHA makes the
+	// lookup fall back to the tag name rather than matching the running digest,
+	// so a re-pushed tag is still visible here.
+	tagImage, err := c.search.CurrentImage(ctx, imageURL, "", currentTag)
+	if err != nil {
+		log.WithField("module", "checker").Warnf("failed to resolve digest for tag %q: %s", currentTag, err)
+		return
+	}
+	if tagImage == nil || len(tagImage.SHA) == 0 {
+		return
+	}
+
+	result.TagDigest = tagImage.SHA
+
+	// MatchesSHA also considers manifest-list children, so a platform image
+	// running from a multi-arch tag is not mistaken for a content change.
+	if tagImage.MatchesSHA(runningDigest) {
+		return
+	}
+
+	result.ContentChanged = true
+	// The same tag now points at different content: this is a content change of
+	// the existing tag, not a version upgrade, so it must not be reported as
+	// up to date. The flag clears as soon as the container is restarted onto the
+	// new digest, since the running digest then matches the tag again.
+	result.IsLatest = false
 }
 
 func (c *Checker) overrideImageURL(log *logrus.Entry, imageURL string, opts *api.Options) string {
@@ -165,6 +253,11 @@ func (c *Checker) isLatestSemver(ctx context.Context, imageURL, currentSHA strin
 	if err != nil {
 		return nil, false, err
 	}
+
+	// latestImage is shared through the search cache: work on a copy so the
+	// cached tag is never mutated (which would corrupt later lookups).
+	result := *latestImage
+	latestImage = &result
 
 	latestImageV := semver.Parse(latestImage.Tag)
 

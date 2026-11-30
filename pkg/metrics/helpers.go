@@ -47,6 +47,18 @@ func buildContainerPartialLabels(namespace, pod, container, containerType string
 	}
 }
 
+func buildDigestLabels(namespace, pod, container, containerType, imageURL, runningDigest, tagDigest string) prometheus.Labels {
+	return prometheus.Labels{
+		"namespace":      namespace,
+		"pod":            pod,
+		"container_type": containerType,
+		"container":      container,
+		"image":          imageURL,
+		"running_digest": runningDigest,
+		"tag_digest":     tagDigest,
+	}
+}
+
 // This _should_ leverage the Controllers Cache
 func (m *Metrics) PodExists(ctx context.Context, ns, name string) bool {
 	pod := &corev1.Pod{}

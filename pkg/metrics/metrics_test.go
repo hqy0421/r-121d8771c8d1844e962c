@@ -278,3 +278,96 @@ func TestPodAnnotationsChangeAfterRegistration(t *testing.T) {
 		testutil.CollectAndCount(metrics.containerImageVersion.MetricVec, MetricNamespace+"_is_latest_version"),
 	)
 }
+
+func newMetricsWithPod(t *testing.T) *Metrics {
+	t.Helper()
+
+	client := fake.NewClientBuilder().WithObjects(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "namespace"},
+	}).Build()
+
+	return New(logrus.NewEntry(logrus.New()), prometheus.NewRegistry(), client)
+}
+
+func TestImageContentChanged(t *testing.T) {
+	m := newMetricsWithPod(t)
+
+	assert.Equal(t, 0,
+		testutil.CollectAndCount(m.containerImageChanged.MetricVec, MetricNamespace+"_is_content_changed"),
+	)
+
+	m.ImageContentChanged("namespace", "pod", "container", "container", "url", true, "sha:123", "sha:456")
+
+	metric, err := m.containerImageChanged.GetMetricWith(buildDigestLabels(
+		"namespace", "pod", "container", "container", "url", "sha:123", "sha:456"))
+	require.NoError(t, err)
+	assert.Equal(t, float64(1), testutil.ToFloat64(metric))
+
+	// Recording a non-change replaces the series rather than leaving the old
+	// running/tag digest pair behind.
+	m.ImageContentChanged("namespace", "pod", "container", "container", "url", false, "sha:456", "sha:456")
+
+	assert.Equal(t, 1,
+		testutil.CollectAndCount(m.containerImageChanged.MetricVec, MetricNamespace+"_is_content_changed"),
+	)
+	metric, err = m.containerImageChanged.GetMetricWith(buildDigestLabels(
+		"namespace", "pod", "container", "container", "url", "sha:456", "sha:456"))
+	require.NoError(t, err)
+	assert.Equal(t, float64(0), testutil.ToFloat64(metric))
+
+	// With no resolvable tag digest there is nothing to compare, so no series.
+	m.ImageContentChanged("namespace", "pod", "container", "container", "url", false, "sha:456", "")
+	assert.Equal(t, 0,
+		testutil.CollectAndCount(m.containerImageChanged.MetricVec, MetricNamespace+"_is_content_changed"),
+	)
+}
+
+func TestImagePending(t *testing.T) {
+	m := newMetricsWithPod(t)
+
+	// A prior up-to-date claim exists; pending must clear it.
+	m.AddImage("namespace", "pod", "container", "container", "url", true, "v1.0.0", "v1.0.0")
+	require.Equal(t, 1,
+		testutil.CollectAndCount(m.containerImageVersion.MetricVec, MetricNamespace+"_is_latest_version"),
+	)
+
+	m.ImagePending("namespace", "pod", "container", "container", "url", true)
+
+	assert.Equal(t, 1,
+		testutil.CollectAndCount(m.containerImagePending.MetricVec, MetricNamespace+"_digest_pending"),
+	)
+	// The unconfirmed "latest" claim has been dropped.
+	assert.Equal(t, 0,
+		testutil.CollectAndCount(m.containerImageVersion.MetricVec, MetricNamespace+"_is_latest_version"),
+	)
+
+	// Once the digest is known the pending marker is removed.
+	m.ImagePending("namespace", "pod", "container", "container", "url", false)
+	assert.Equal(t, 0,
+		testutil.CollectAndCount(m.containerImagePending.MetricVec, MetricNamespace+"_digest_pending"),
+	)
+}
+
+func TestDigestMetricsRemovedWithImage(t *testing.T) {
+	m := newMetricsWithPod(t)
+
+	// ImagePending clears any content-change series (the content is
+	// unconfirmed), so exercise removal of each metric independently.
+	m.ImageContentChanged("namespace", "pod", "container", "container", "url", true, "sha:123", "sha:456")
+	require.Equal(t, 1,
+		testutil.CollectAndCount(m.containerImageChanged.MetricVec, MetricNamespace+"_is_content_changed"),
+	)
+	m.RemoveImage("namespace", "pod", "container", "container")
+	assert.Equal(t, 0,
+		testutil.CollectAndCount(m.containerImageChanged.MetricVec, MetricNamespace+"_is_content_changed"),
+	)
+
+	m.ImagePending("namespace", "pod", "container", "container", "url", true)
+	require.Equal(t, 1,
+		testutil.CollectAndCount(m.containerImagePending.MetricVec, MetricNamespace+"_digest_pending"),
+	)
+	m.RemoveImage("namespace", "pod", "container", "container")
+	assert.Equal(t, 0,
+		testutil.CollectAndCount(m.containerImagePending.MetricVec, MetricNamespace+"_digest_pending"),
+	)
+}

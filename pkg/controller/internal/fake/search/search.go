@@ -40,6 +40,24 @@ func (f *FakeSearch) With(image *api.ImageTag, err error) *FakeSearch {
 	return f
 }
 
+// WithCurrentImage sets the image returned by CurrentImage independently of
+// LatestImage, so tests can model a tag resolving to a different digest than
+// the latest upstream image.
+func (f *FakeSearch) WithCurrentImage(image *api.ImageTag, err error) *FakeSearch {
+	f.currentImageF = func() (*api.ImageTag, error) {
+		return image, err
+	}
+	return f
+}
+
+// WithResolvedTag sets the value returned by ResolveSHAToTag.
+func (f *FakeSearch) WithResolvedTag(tag string, err error) *FakeSearch {
+	f.resolveSHAToTagF = func() (string, error) {
+		return tag, err
+	}
+	return f
+}
+
 func (f *FakeSearch) LatestImage(context.Context, string, *api.Options) (*api.ImageTag, error) {
 	return f.latestImageF()
 }

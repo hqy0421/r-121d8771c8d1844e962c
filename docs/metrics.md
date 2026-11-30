@@ -19,6 +19,15 @@ By default, version-checker exposes the following Prometheus metrics on `0.0.0.0
   - Value `1`: The running image (by digest or tag) still exists in the registry.
   - Value `0`: The running image was not found upstream, which can indicate the tag/digest has been deleted and future pulls may fail.
   - Not emitted when availability cannot be determined (e.g. a transient registry lookup error), to avoid false negatives.
+- `version_checker_is_content_changed`: Whether the referenced tag now resolves to a different digest upstream than the one the container is actually running.
+  - Labels: `namespace`, `pod`, `container`, `container_type`, `image`, `running_digest`, `tag_digest`
+  - Value `1`: The same tag has been re-pushed and now points at different content than the pod is running. This is a content change of an existing tag, not a version upgrade.
+  - Value `0`: The tag resolves to the digest the pod is running (including a platform digest present in the tag's manifest list).
+  - The running digest is always taken from the pod's container status, never inferred from a tag. A reference pinned by digest is a fixed investigation and is not compared against a floating tag, so no series is emitted for it. The series clears once the pod is restarted onto the new digest.
+- `version_checker_digest_pending`: Whether the digest the container is actually running could not be determined.
+  - Labels: `namespace`, `pod`, `container`, `container_type`, `image`
+  - Value `1`: The running digest is unknown, so the deployed content cannot be confirmed. While pending, `is_latest_version`, `image_timestamp`, `is_available` and `is_content_changed` are not emitted, because the registry tag must not be used to infer that the latest version is running.
+  - Not emitted once the digest is known again.
 
 ## Kubernetes Version Metrics
 
@@ -142,3 +151,51 @@ spec:
 ```
 
 > Note: `version_checker_image_timestamp` is only present for images whose registry reports a creation time, so the abandoned-image alert only fires for those. `version_checker_is_available` has broader coverage, as it also resolves images by tag.
+
+## Alerting on a re-pushed tag (content change) and on unconfirmed digests
+
+A tag can be re-pushed to point at new content without changing its name. This is not a version upgrade: the pod is running older content than the tag now references, and a restart would silently change what is deployed. `version_checker_is_content_changed` reports exactly this by comparing the digest the pod is actually running against the digest the tag resolves to now.
+
+When the running digest cannot be read from the pod (for example, before the first container status is reported), `version_checker_digest_pending` is `1` and the other derived series are withheld, rather than assuming the tag means the registry's latest version is running.
+
+Example `PrometheusRule`:
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: version-checker-image-drift
+spec:
+  groups:
+    - name: version-checker.rules
+      rules:
+        # A tag now points at different content than the pod is running.
+        - alert: VersionCheckerImageContentChanged
+          expr: version_checker_is_content_changed == 1
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: running image tag now resolves to new content
+            description: >-
+              The image for {{ $labels.namespace }}/{{ $labels.pod }} container
+              {{ $labels.container }} ({{ $labels.image }}) is running digest
+              {{ $labels.running_digest }}, but its tag now resolves to
+              {{ $labels.tag_digest }}. A restart will deploy different content.
+
+        # The running digest is unknown, so the deployed content is unconfirmed.
+        - alert: VersionCheckerImageDigestPending
+          expr: version_checker_digest_pending == 1
+          for: 30m
+          labels:
+            severity: info
+          annotations:
+            summary: running image digest could not be confirmed
+            description: >-
+              version-checker could not determine the digest running for
+              {{ $labels.namespace }}/{{ $labels.pod }} container
+              {{ $labels.container }} ({{ $labels.image }}). The deployed content
+              is unconfirmed; do not treat it as up to date until the digest is
+              reported.
+```
+
